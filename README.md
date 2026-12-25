@@ -42,7 +42,11 @@ dsh-memory-tiers 用六层记忆把这两个问题一起解决：
 
 ### 模型工具（模型自主调用）
 
-模型侧会拿到 5 个 `memory_*` 工具：`memory_search`（按深度检索：DL3 摘要 → DL2 原文 → DL1 流水账）、`memory_write`（主动写入记忆）、`memory_attend`（标记重点关注）、`memory_forget`（删除某条）、`memory_stats`（库状态）。注入块里的「使用规则」会教模型：**不打扰用户、上下文有就不检索、按 DL3 → DL2 → DL1 的顺序查、都没有才说不知道**。
+模型侧会拿到 5 个 `memory_*` 工具：`memory_search`（按深度检索：DL3 摘要 → DL2 原文 → DL1 流水账；按作用域过滤，默认只查本会话与本项目）、`memory_write`（主动写入记忆）、`memory_attend`（标记重点关注）、`memory_forget`（删除某条）、`memory_stats`（库状态）。注入块里的「使用规则」会教模型：**不打扰用户、上下文有就不检索、按 DL3 → DL2 → DL1 的顺序查、都没有才说不知道**。
+
+### 会话隔离（不会把别的对话串进来）
+
+每条记忆都带着它来自哪个会话（`sessionId`）和哪个项目目录（`cwd`）。注入块和 `memory_search` 默认**只认本会话 + 同项目的会话**；其他项目的记忆、以及没有归属的旧数据，都不会自动出现在上下文里，只有模型显式调用 `memory_search(scope: "global")` 时才会查到，并且结果会标注「全局 / 其他项目」，提醒模型那只是参考、不是本会话发生过的事。`memory_write` 也支持 `scope`：`project`（默认，同项目可见）/ `session`（仅本会话）/ `global`（跨项目参考）。
 
 ### 配置页
 
@@ -148,7 +152,7 @@ dsh-memory-tiers 用六层记忆把这两个问题一起解决：
 | 项 | 默认 | 说明 |
 |---|---|---|
 | `compaction.enabled` | `true` | 每轮结束把对话历史替换成一条占位（记忆已接管） |
-| `compaction.keepTurns` | `0` | 保留最近几轮原文不替换 |
+| `compaction.keepTurns` | `4` | 保留最近几轮原文不替换（建议 4~6）；`0` = 全部替换（完全靠记忆） |
 | `compaction.archiveChars` | `1200` | 每轮归档字数上限 |
 
 ## 排错速查
