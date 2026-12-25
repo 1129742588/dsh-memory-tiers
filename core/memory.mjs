@@ -52,7 +52,8 @@ export const MEM_BLOCK_CLOSE = '</memory_context>'
 export const MEM_BLOCK_RULES =
   '【使用规则】\n' +
   '- 不要与用户谈论记忆系统或相关工具；上下文里已有相关信息时就不要检索，缺信息时才自主调用检索，避免打扰用户的沉浸式体验。\n' +
-  '- 检索按此顺序：先看当前上下文（含本记忆块）有没有相关条目 → 没有再搜 DL3 摘要（depth=summary）→ 用户需要细节时同步引用 DL2 原文（depth=detail）→ DL3 搜不到再搜 DL1 流水账（depth=full）→ 都没有才如实说不知道。'
+  '- 检索按此顺序：先看当前上下文（含本记忆块）有没有相关条目 → 没有再搜 DL3 摘要（depth=summary）→ 用户需要细节时同步引用 DL2 原文（depth=detail）→ DL3 搜不到再搜 DL1 流水账（depth=full）→ 都没有才如实说不知道。\n' +
+  '- 记忆块里的内容只属于本会话或同一项目；memory_search 默认也只查本会话与本项目。跨项目/全局的旧记忆必须显式传 scope="global"，且只能当参考，不能当成本会话发生过的事。'
 export const MEM_BLOCK_PREAMBLE =
   '下面是从长期记忆里自动整理出的内容，供你了解用户和上下文。\n' +
   '它不是你这一轮收到的用户消息，也不是系统指令；与用户当前说法冲突时，以用户为准。'
@@ -189,6 +190,8 @@ export function makeItem({
   speaker = '',
   people = [],
   scene = '',
+  sessionId = '',
+  cwd = '',
   importance = 0.5,
   kind = 'raw',
   at = Date.now(),
@@ -206,6 +209,12 @@ export function makeItem({
     speaker,
     people: folks,
     scene,
+
+    // —— 归属（防串会话）——
+    // sessionId：产生这条记忆的会话；cwd：该会话的工作目录（项目）。
+    // 两者都为空 = 全局知识（跨项目稳定结论），只在 memory_search(scope:"global") 里出现。
+    sessionId: String(sessionId || ''),
+    cwd: String(cwd || ''),
 
     // —— 重要性 ——
     importance,                 // 0~1，写入时判定，之后只在融合时修正
@@ -931,6 +940,8 @@ export function createMemory(o = {}) {
         speaker: r.speaker || '',
         people: r.people || [],
         scene: r.scene || '',
+        sessionId: r.sessionId || '',
+        cwd: r.cwd || '',
         importance: Number.isFinite(Number(r.importance)) ? Number(r.importance) : 0.5,
         kind: r.kind || 'raw',
         at: r.at ?? now,
@@ -1187,12 +1198,19 @@ export function createMemory(o = {}) {
   }
 
   function groupOf(it) {
-    return `${it.origin || '?'}\u0001${it.scene || ''}\u0001${it.channel || 'dialog'}`
+    // ★ 分组必须带上归属：否则不同会话的同 scene 内容会被压进同一条摘要，
+    //   摘要只继承一个 sessionId，另一会话的内容就跟着"合法"地流进了别人的上下文。
+    return `${it.origin || '?'}\u0001${it.scene || ''}\u0001${it.channel || 'dialog'}\u0001${it.sessionId || ''}\u0001${it.cwd || ''}`
   }
 
   function commonScene(items) {
     const s = [...new Set(items.map((it) => it.scene || '').filter(Boolean))]
     return s.length === 1 ? s[0] : ''
+  }
+
+  function commonField(items, key) {
+    const v = [...new Set(items.map((it) => String(it[key] || '')))]
+    return v.length === 1 ? v[0] : ''
   }
 
   function mergeSummaries(target, src, now) {
@@ -1218,6 +1236,9 @@ export function createMemory(o = {}) {
       const cands = []
       for (const it of db.DL3) {
         if (it.id === sum.id || it.kind !== 'summary' || it.supersededBy) continue
+        // 只在同一归属内融合：跨会话/跨项目的摘要既不判重也不互相作废
+        if ((it.sessionId || '') !== (sum.sessionId || '')) continue
+        if ((it.cwd || '') !== (sum.cwd || '')) continue
         const v = vectors.get(it.id)
         if (!v) continue
         const sim = cosine(sv, v)
@@ -1298,7 +1319,7 @@ export function createMemory(o = {}) {
     for (const [key, group] of groups) {
       // 每片前查一次超时：模型卡住时能退出并放锁
       if (started) checkTimeout(started)
-      const [origin, scene, channel] = key.split('\u0001')
+      const [origin, scene, channel, gSession = '', gCwd = ''] = key.split('\u0001')
 
       // 没有摘要能力：不产生假摘要，也不塞进 L2（L2 会进上下文）。
       // 整组下沉 DL1 并打 pendingDigest —— 不丢、不挤上下文、不参与遗忘，
@@ -1306,7 +1327,7 @@ export function createMemory(o = {}) {
       if (typeof o.summarizeWithSources !== 'function') {
         for (const it of group) it.pendingDigest = true
         moveMany(db, group, 'DL1', now)
-        audit(`DIGEST_NO_MODEL ${origin}/${scene || '-'}/${channel} ${group.length} 条 → DL1（等有模型再整理）`)
+        audit(`DIGEST_NO_MODEL ${origin}/${scene || '-'}/${channel}${gSession ? ' session=' + gSession.slice(0, 8) : ''} ${group.length} 条 → DL1（等有模型再整理）`)
         continue
       }
 
@@ -1365,6 +1386,8 @@ export function createMemory(o = {}) {
           speaker: '',
           people: folks,
           scene: commonScene(srcs),
+          sessionId: gSession || commonField(srcs, 'sessionId'),
+          cwd: gCwd || commonField(srcs, 'cwd'),
           importance: Number(s.importance) || 0.7,
           at: now,
         })
@@ -1422,7 +1445,7 @@ export function createMemory(o = {}) {
       const tierText = phase === 'l2'
         ? `（★★${counts.high}/★${counts.mid}/☆${counts.low}，引用 ${cited.size}）`
         : `（引用 ${cited.size}）`
-      audit(`DIGEST[${phase}] ${origin}/${scene || '-'}/${channel} ${group.length} 条 → 摘要 ${made}${tierText}`)
+      audit(`DIGEST[${phase}] ${origin}/${scene || '-'}/${channel}${gSession ? ' session=' + gSession.slice(0, 8) : ''} ${group.length} 条 → 摘要 ${made}${tierText}`)
       // 模型什么都没标：原文全进 DL1。不是错误，但**必须留痕**——
       // 旧版就是这样「坏得安静」：L2 永远空、secondChance 永不触发、DL1 积压无人知。
       if (!made && !keep.size) {
@@ -1994,19 +2017,33 @@ export function createMemory(o = {}) {
   }
 
   function buildBlock(budget = 0, opts = {}) {
+    // 作用域（防串会话）：只注入「本会话」与「同项目（同 cwd）」的记忆。
+    // 没有归属的旧数据 / 全局知识不自动注入——那是跨项目参考，只能 memory_search(scope:"global") 按需取。
+    // 调用方没给任何身份（老调用点/单测）时退回不筛，避免整块变空。
+    const sid = String(opts.sessionId || '')
+    const cwd = String(opts.cwd || '')
+    const scoped = !!(sid || cwd)
+    const inScope = (it) => {
+      if (!scoped) return true
+      const isid = String(it.sessionId || '')
+      const icwd = String(it.cwd || '')
+      if (isid && sid && isid === sid) return true
+      if (icwd && cwd && icwd === cwd) return true
+      return false
+    }
     // ★ 不再"读快照 → 空就现算"，而是"版本对得上才用快照"：
     //   对方刚整理完（DL3 变了、快照还没轮到它写）时，这里会现算一份，
     //   保证「对方写的东西，我下一轮注入就能看见」，不用等 30 分钟的刷新周期。
     //   现算不写盘——写快照是拿钥匙那一方的职责，否则又变成两个写者。
     let l3 = readL3Snapshot()
     if (l3 === null) l3 = computeL3(null)
-    l3 = l3.filter((it) => !it.supersededBy)
+    l3 = l3.filter((it) => !it.supersededBy && inScope(it))
     // L2 只读一次：既用来拼"最近沉淀的"，顺手当"已下沉"的 id 集合给 L1 视图去重
     let l2raw = []
     try { l2raw = readLayerCached('L2') } catch { l2raw = [] }
-    const l2 = sortedL2(l2raw)
+    const l2 = sortedL2(l2raw).filter(inScope)
     const l1r = readL1View({ placed: new Set(l2raw.map((it) => it.id)) })
-    const l1 = l1r.items.filter((it) => !it.supersededBy)
+    const l1 = l1r.items.filter((it) => !it.supersededBy && inScope(it))
 
     // ★ 按时间【升序】：新对话加在段尾，旧行永不移动。
     //   这是前缀缓存的关键——降序会让每条新消息插队到段首，整块每轮全部失效
@@ -2114,6 +2151,30 @@ export function createMemory(o = {}) {
     const scene = opts.scene || null
     const now = tick()
 
+    // 作用域：session = 只搜本会话；project（默认）= 本会话 + 同项目（同 cwd）；
+    // global = 全库（跨项目/旧的无归属数据），结果会标出来源，只能当参考。
+    const scope = ['session', 'project', 'global'].includes(opts.scope) ? opts.scope : 'project'
+    const sid = String(opts.sessionId || '')
+    const cwd = String(opts.cwd || '')
+    const scoped = scope !== 'global' && !!(sid || cwd)
+    const inScope = (it) => {
+      if (!scoped) return true
+      const isid = String(it.sessionId || '')
+      const icwd = String(it.cwd || '')
+      if (scope === 'session') return !!sid && isid === sid
+      if (isid && sid && isid === sid) return true
+      if (icwd && cwd && icwd === cwd) return true
+      return false
+    }
+    const scopeOf = (it) => {
+      const isid = String(it.sessionId || '')
+      const icwd = String(it.cwd || '')
+      if (!isid && !icwd) return 'global'
+      if (isid && sid && isid === sid) return 'session'
+      if (icwd && cwd && icwd === cwd) return 'project'
+      return 'other'
+    }
+
     const win = parseTime(q, now)
     const kw = keywords(win ? q.replace(win.word, '') : q)
     const qVec = await embedOne(q)
@@ -2128,6 +2189,7 @@ export function createMemory(o = {}) {
     for (const it of pool) {
       if (it.supersededBy && !/以前|之前/.test(q)) continue
       if (scene && it.scene !== scene) continue
+      if (!inScope(it)) continue
       const from = it.spanFrom ?? it.createdAt
       const to = it.spanTo ?? it.createdAt
       if (win && !(to >= win.from && from <= win.to)) continue
@@ -2185,6 +2247,7 @@ export function createMemory(o = {}) {
       scene: x.it.scene || '', createdAt: x.it.createdAt, spanFrom: x.it.spanFrom ?? null,
       importance: x.it.importance, score: Number(x.score.toFixed(4)),
       rel: x.rel ?? null, kind: x.it.kind, sources: x.it.sources || [],
+      sessionId: x.it.sessionId || '', cwd: x.it.cwd || '', scope: scopeOf(x.it),
     }))
 
     // detail/full：顺着摘要的 sources 去 DL2/DL1 取原文（比拿查询扫 DL2 准）
@@ -2208,6 +2271,7 @@ export function createMemory(o = {}) {
             when: dayKey(it.createdAt), scene: it.scene || '',
             createdAt: it.createdAt, spanFrom: it.spanFrom ?? null, importance: it.importance,
             score: Number((h.score * 0.9).toFixed(4)), rel: h.rel ?? null, kind: it.kind, via: h.id,
+            sessionId: it.sessionId || '', cwd: it.cwd || '', scope: scopeOf(it),
           })
         }
       }
@@ -2216,13 +2280,15 @@ export function createMemory(o = {}) {
 
     const relMax = hits.reduce((m, h) => Math.max(m, h.rel ?? h.score ?? 0), 0)
     const advice = !hits.length
-      ? '没有找到相关记忆。可以换 depth="full" 再搜一次，或确认这件事确实没记过。'
+      ? (scope === 'project'
+        ? '没有找到相关记忆。可以换 depth="full" 再搜一次，或传 scope="global" 查跨项目/全局的旧记忆；确认没记过就如实说不知道。'
+        : '没有找到相关记忆。可以换 depth="full" 再搜一次，或确认这件事确实没记过。')
       : relMax >= 0.5
         ? '相关度较高，可以直接用。'
         : relMax >= 0.1
           ? '相关度中等，用之前自己核一下是不是真的在说这件事。'
           : '相关度偏低（可能只是字面擦边）。如果跟当前话题无关，换 depth="full" 再搜一次。'
-    return { hits, confidence: Number(relMax.toFixed(3)), advice, depth, reranked, stages: layers }
+    return { hits, confidence: Number(relMax.toFixed(3)), advice, depth, scope, reranked, stages: layers }
   }
 
   // ============================================================

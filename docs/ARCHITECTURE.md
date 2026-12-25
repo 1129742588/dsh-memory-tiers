@@ -1,4 +1,4 @@
-﻿# 架构文档（ARCHITECTURE）—— 详细版
+# 架构文档（ARCHITECTURE）—— 详细版
 
 > 面向要**理解、维护、移植**本插件的开发者。当前参考实现是 dsh 端（cordis 插件协议），
 > 移植目标（astrbot）只需要替换「宿主适配层」（§9），引擎与协议层（§3–§7）应当原样保留。
@@ -231,7 +231,15 @@ parts = []
 4. L3 快照**内容没变就不重写**（连 mtime 都要稳），`viewRefreshMin` 只兜底。
 5. 头部三段固定：`<memory_context>` + 使用规则 + 说明语；正文空则整块不注入。
 
-块尾提示：`（当前会话的对话历史已由记忆替代；需要原话细节请调用 memory_search）`——只在真的有记忆内容时出现（压缩守卫依赖这一点：记忆块非空才允许压缩历史）。
+块尾提示随 `compaction.keepTurns` 变化：`0` 时是 `（当前会话的对话历史已由记忆替代；需要原话细节请调用 memory_search）`；大于 0（默认 4）时是 `（更早的对话历史已归档进记忆，最近 N 轮原文保留；需要更早的原话请调用 memory_search）`——只在真的有记忆内容时出现（压缩守卫依赖这一点：记忆块非空才允许压缩历史）。
+
+### 4.8 会话 / 项目作用域（防串会话，1.4.0）
+
+- **归属标签**：`makeItem` 给每条记录写 `sessionId`（宿主会话 id）与 `cwd`（会话项目目录）。抓取（`writeTurn`）、归档（`compactSurface` 的 `writeTurn` 行）、工作模式骨架都带归属；`memory_write` 按 `scope` 决定写什么：`project`（默认，带 sessionId + cwd）/ `session`（只带 sessionId）/ `global`（两个都空）。
+- **注入（`buildBlock(budget, { sessionId, cwd })`）**：`inScope(it)` = `it.sessionId === sid` 或 `it.cwd === cwd`；两个归属都为空（旧数据 / 全局知识）的条目不自动注入；调用方没传任何身份时退回不筛（兼容老调用点与单测）。L3 快照、L2 原话、L1 近况三处都过同一道 `inScope`。
+- **检索（`search(q, { scope, sessionId, cwd })`）**：`scope` ∈ `session`（只本会话）/ `project`（默认，本会话 + 同项目）/ `global`（全库，需显式传）。`global` 结果带 `scope: 'global' | 'other'`，工具层会提示「仅供参考，不是本会话历史」；空结果时提示可传 `scope: "global"`。
+- **整理不跨归属**：`groupOf` 的 key 拼进 `sessionId`/`cwd`（不同归属不压进同一摘要）；融合（`fuseSummary`）只在相同归属内进行；摘要继承分组归属（`commonField` 兜底）。
+- **为什么**：摘要/原话原本只有「时间 + 说话人」，换一个会话就会把别的对话当成本会话历史注入（用户实际遇到的「串会话」）。归属字段是纯追加字段，旧数据缺省为空 → 进全局层，不破坏既有库。
 
 ---
 
@@ -262,6 +270,7 @@ parts = []
 - `coerce`：类型强制 + min/max 校验；越界字段**拒绝但其它字段照存**（`changed` 只回变化的键）。
 - 未知字段：**保留并进 `ignored`**（升级不留暗坑），绝静默丢弃。
 - v1 → v2 迁移：平面配置名映射（`V1_MEMORY_MAP`）+ 时间单位自动换算（`quietMs` → 分钟）。
+- v2 → v3 迁移：`compaction.keepTurns` 默认值 `0 → 4`；旧配置里被补进文件的 `keepTurns: 0`（旧默认值）一次性改成 4，v3 配置里显式写的 `0` 保留。
 - 「配了不生效」是测试专门防的缺陷：每个 schema 项必须真的有人读（preflight 有对应检查）。
 - 配置损坏（JSON 解析失败）：`config.json.broken-<时间戳>` 备份后重建默认配置（`CONFIG_BROKEN`）。
 

@@ -200,6 +200,9 @@ export async function compactSurface(session, mem, opts = {}) {
       text: `[归档] 前 ${plan.rounds} 轮对话（已被压缩出上下文）：\n${lines.join('\n')}`,
       speaker: 'archive',
       channel: 'dialog',
+      // 归档内容必须带归属，否则会被当成"全局旧数据"再也注入不回本会话
+      sessionId: session?.id ? String(session.id) : '',
+      cwd: String(session?.header?.cwd || session?.cwd || ''),
     }])
     if (!res?.ok) {
       audit('COMPACT_SKIP', `reason=archive-failed rounds=${plan.rounds}`)
@@ -562,6 +565,13 @@ export function apply(ctx, patchConfig = {}) {
   }
 
   // ── ③ 工具 ──
+  // 工具调用发生在哪个会话/项目：DS 的 ToolExecution 契约里是 exec.agent.session。
+  const execScope = (exec) => {
+    const s = exec?.agent?.session || exec?.session || null
+    const sid = s?.id ? String(s.id) : ''
+    const cwd = s?.header?.cwd || s?.cwd || ''
+    return { sid, cwd: cwd ? String(cwd) : '' }
+  }
   const textRender = (_args, value) => [{ type: 'text', text: String(value ?? '') }]
   const output = { schema: {}, render: textRender }
   const tools = [
@@ -569,25 +579,32 @@ export function apply(ctx, patchConfig = {}) {
       name: 'memory_write',
       description:
         '把值得长期记住的信息写入记忆。适用于：用户的偏好/习惯、已确定的决定、'
-        + '项目背景、踩过的坑与结论。不要用来记临时性的中间过程。',
+        + '项目背景、踩过的坑与结论。不要用来记临时性的中间过程。'
+        + 'scope：project（本会话与同项目可见，默认）/ session（仅本会话）/ '
+        + 'global（跨项目稳定结论，如用户偏好、环境配置、踩坑教训；只在显式跨项目检索时出现）。',
       parameters: {
         type: 'object',
         properties: {
           text: { type: 'string', description: '一条独立可读的结论，别用代词' },
           importance: { type: 'number', description: '0~1，默认由模型判断；用户明确强调的给 0.8 以上' },
           channel: { type: 'string', description: 'dialog / action / event，默认 dialog' },
+          scope: { type: 'string', description: 'project（默认）/ session / global' },
         },
         required: ['text'],
       },
       output,
-      async execute(args = {}) {
+      async execute(args = {}, exec = {}) {
         const text = String(args.text || '').trim()
         if (!text) return '写入失败：text 不能为空'
+        const { sid, cwd } = execScope(exec)
+        const scope = ['session', 'project', 'global'].includes(args.scope) ? args.scope : 'project'
         const r = await mem.write({
           text,
           speaker: 'user',
           channel: args.channel || 'dialog',
           importance: Number.isFinite(Number(args.importance)) ? Number(args.importance) : null,
+          sessionId: scope === 'global' ? '' : sid,
+          cwd: scope === 'project' ? cwd : '',
         })
         return r?.ok ? `已记住 [${r.ids?.[0] || '?'}]（L1）` : `写入失败：${r?.error || '未知原因'}`
       },
@@ -596,27 +613,40 @@ export function apply(ctx, patchConfig = {}) {
       name: 'memory_search',
       description:
         '检索长期记忆。当用户提到过去聊过的事、旧约定、项目历史时调用。'
-        + 'depth：summary（只搜摘要，默认）/ detail（摘要+原文）/ full（再加流水账）。',
+        + 'depth：summary（只搜摘要，默认）/ detail（摘要+原文）/ full（再加流水账）。'
+        + 'scope：project（本会话+同项目，默认）/ session（只本会话）/ '
+        + 'global（跨项目与全局知识，必须显式指定；结果只是参考，不是本会话的历史）。',
       parameters: {
         type: 'object',
         properties: {
           query: { type: 'string', description: '关键词或短句，别写整段问题' },
           depth: { type: 'string', description: 'summary / detail / full，默认 summary' },
           limit: { type: 'number', description: '返回条数，默认 6' },
+          scope: { type: 'string', description: 'project（默认）/ session / global' },
         },
         required: ['query'],
       },
       output,
-      async execute(args = {}) {
+      async execute(args = {}, exec = {}) {
         const q = String(args.query || '').trim()
         if (!q) return '检索失败：query 不能为空'
+        const { sid, cwd } = execScope(exec)
+        const scope = ['session', 'project', 'global'].includes(args.scope) ? args.scope : 'project'
         const r = await mem.search(q, {
           depth: args.depth || 'summary',
           limit: Math.min(20, Number(args.limit) || 6),
+          scope, sessionId: sid, cwd,
         })
         if (!r.hits.length) return '没有找到相关记忆。'
-        const lines = r.hits.map((h) => `- [${h.id}] (${h.layer} ${h.when}) ${h.text}`)
+        const tag = (h) => {
+          if (h.scope === 'session') return ''
+          if (h.scope === 'project') return h.sessionId && h.sessionId !== sid ? ' · 同项目其他会话' : ''
+          if (h.scope === 'global') return ' · 全局'
+          return ` · 其他项目${h.cwd ? '@' + basename(h.cwd) : ''}`
+        }
+        const lines = r.hits.map((h) => `- [${h.id}] (${h.layer} ${h.when}${tag(h)}) ${h.text}`)
         lines.push('', `（${r.advice}）`)
+        if (scope === 'global') lines.push('（以上是跨项目/全局检索结果，仅供参考，不是本会话的历史；不要当成本会话发生过的事）')
         lines.push('（确认这些确实相关后，请调用 memory_attend 传 id 列表；只搜到不算数）')
         return lines.join('\n')
       },
@@ -703,29 +733,31 @@ export function apply(ctx, patchConfig = {}) {
     minSim: Number(runCfg.capture?.semantic?.minSim) ?? 0.35,
     ttlMs: (Number(runCfg.capture?.semantic?.ttlMin) || 3) * 60 * 1000,
   })
-  let semCache = { text: '', at: 0 }
+  let semCache = { sid: '', text: '', at: 0 }
   let semBusy = false
 
-  function prefetchSemantic(query) {
+  function prefetchSemantic(query, { sid = '', cwd = '' } = {}) {
     if (!semanticOn() || semBusy) return
     const q = String(query || '').trim()
     if (!q) return
     const sc = semanticCfg()
     semBusy = true
     Promise.resolve()
-      .then(() => mem.search(q.slice(0, 200), { limit: sc.topK }))
+      .then(() => mem.search(q.slice(0, 200), { limit: sc.topK, scope: 'project', sessionId: sid, cwd }))
       .then((res) => {
         const keep = (res?.hits || []).filter((h) => Number(h.rel ?? h.score ?? 0) >= sc.minSim)
         semCache = keep.length
-          ? { text: ['## 相关的旧事', ...keep.map((h) => `- ${h.when} [${h.layer}] ${String(h.text).replace(/\s+/g, ' ')}`)].join('\n'), at: Date.now() }
-          : { text: '', at: 0 }
+          ? { sid: String(sid || ''), text: ['## 相关的旧事', ...keep.map((h) => `- ${h.when} [${h.layer}] ${String(h.text).replace(/\s+/g, ' ')}`)].join('\n'), at: Date.now() }
+          : { sid: '', text: '', at: 0 }
       })
-      .catch((e) => { audit('SEMANTIC_FAIL', String(e?.message ?? e)); semCache = { text: '', at: 0 } })
+      .catch((e) => { audit('SEMANTIC_FAIL', String(e?.message ?? e)); semCache = { sid: '', text: '', at: 0 } })
       .finally(() => { semBusy = false })
   }
 
-  const semanticExtra = () => {
+  const semanticExtra = (sid = '') => {
     if (!semanticOn() || !semCache.text) return null
+    // 一次检索只属于发起它的那个会话：别的会话不能看到这份「相关旧事」
+    if (semCache.sid !== String(sid || '')) return null
     if (Date.now() - semCache.at > semanticCfg().ttlMs) return null
     return semCache.text
   }
@@ -775,6 +807,7 @@ export function apply(ctx, patchConfig = {}) {
     return [{
       text: bits.join('；'),
       speaker: 'user', channel: 'event', scene: 'work', turnId,
+      sessionId: String(sid || ''), cwd: buf.cwd || '',
     }]
   }
 
@@ -785,11 +818,12 @@ export function apply(ctx, patchConfig = {}) {
       return makeSkeletonRows(buf, { sid, at: at || Date.now() })
     }
     const cap = capFor(sid)
+    const owner = { sessionId: String(sid || ''), cwd: buf.cwd || '' }
     const rows = []
-    for (const t of buf.user) rows.push({ text: t, speaker: 'user', channel: 'dialog', scene: workLike ? 'work' : 'dsh', turnId })
+    for (const t of buf.user) rows.push({ text: t, speaker: 'user', channel: 'dialog', scene: workLike ? 'work' : 'dsh', turnId, ...owner })
     if (buf.bot.length) {
       const botText = buf.bot.join('\n').trim()
-      if (botText) rows.push({ text: botText.slice(0, cap.bot), speaker: 'bot', channel: 'dialog', scene: workLike ? 'work' : 'dsh', turnId })
+      if (botText) rows.push({ text: botText.slice(0, cap.bot), speaker: 'bot', channel: 'dialog', scene: workLike ? 'work' : 'dsh', turnId, ...owner })
     }
     for (const c of buf.tools.values()) {
       const out = c.done ? (c.out || '（无输出）') : '（被中断，无结果）'
@@ -797,6 +831,7 @@ export function apply(ctx, patchConfig = {}) {
       rows.push({
         text: `运行 ${c.name}「${String(c.args || '').slice(0, 120)}」→ ${head}：${out}`,
         speaker: 'bot', channel: 'action', scene: workLike ? 'work' : 'dsh', turnId,
+        ...owner,
       })
     }
     return rows
@@ -823,7 +858,12 @@ export function apply(ctx, patchConfig = {}) {
     // 替掉历史就等于让模型失忆）。
     if ((Number(runCfg.compaction.keepTurns) || 0) === 0) {
       let block = ''
-      try { block = mem.buildBlock(Number(runCfg.inject.maxChars) || 0, {}) } catch { block = '' }
+      try {
+        block = mem.buildBlock(Number(runCfg.inject.maxChars) || 0, {
+          sessionId: sid,
+          cwd: String(sessionObj?.header?.cwd || sessionObj?.cwd || ''),
+        })
+      } catch { block = '' }
       if (!block) { audit('COMPACT_SKIP', 'reason=no-context'); return null }
     }
     if (compacting) return null
@@ -871,7 +911,7 @@ export function apply(ctx, patchConfig = {}) {
         if (!t) return
         buf.user.push(t.slice(0, capFor(sid).user))
         buf.chars += t.length
-        prefetchSemantic(t.slice(0, 200))
+        prefetchSemantic(t.slice(0, 200), { sid, cwd: buf.cwd || '' })
         return
       }
 
@@ -941,8 +981,13 @@ export function apply(ctx, patchConfig = {}) {
   const injection = { mode: 'none', ok: false, reason: null, order: null }
 
   const sidFromAssembly = (asm) => {
-    const id = asm?.agent?.session?.id ?? asm?.agent?.sessionId ?? asm?.sessionId ?? null
+    const id = asm?.session?.id ?? asm?.agent?.session?.id ?? asm?.agent?.sessionId ?? asm?.sessionId ?? null
     return id ? String(id) : null
+  }
+  const cwdFromAssembly = (asm) => {
+    const cwd = asm?.session?.header?.cwd ?? asm?.session?.cwd
+      ?? asm?.agent?.session?.header?.cwd ?? asm?.agent?.session?.cwd ?? asm?.cwd ?? ''
+    return cwd ? String(cwd) : ''
   }
 
   /**
@@ -998,19 +1043,26 @@ export function apply(ctx, patchConfig = {}) {
    *   而命令执行在组装之前，加上 keepTurns=0 的压缩把上一轮快照替换成了占位，
    *   所以会话消息里必然看不到本轮的块。要「看注入内容」只能自己构建。
    */
-  const buildInjectedBlock = (asm = null, forcedSid = null) => {
+  const buildInjectedBlock = (asm = null, forcedSid = null, forcedCwd = null) => {
     const sid = forcedSid || sidFromAssembly(asm)
+    const cwd = forcedCwd !== null ? String(forcedCwd || '') : cwdFromAssembly(asm)
     const mode = sid ? modeOf(sid) : (globalWorkDefault() ? 'work' : 'normal')
     if (mode === 'work') { injection.reason = 'work-mode'; return '' }
     if (mode === 'exempt') { injection.reason = 'session-exempt'; return '' }
     if (runCfg.inject.enabled === false) { injection.reason = 'inject-disabled'; return '' }
     injection.reason = null
     try {
-      return mem.buildBlock(Number(runCfg.inject.maxChars) || 0, {
-        notice: Number(runCfg.compaction.keepTurns) === 0 && runCfg.compaction.enabled !== false
+      const keepTurns = Number(runCfg.compaction.keepTurns) || 0
+      const notice = runCfg.compaction.enabled === false
+        ? ''
+        : keepTurns === 0
           ? '（当前会话的对话历史已由记忆替代；需要原话细节请调用 memory_search）'
-          : '',
-        extra: semanticExtra(),
+          : `（更早的对话历史已归档进记忆，最近 ${keepTurns} 轮原文保留；需要更早的原话请调用 memory_search）`
+      return mem.buildBlock(Number(runCfg.inject.maxChars) || 0, {
+        sessionId: sid || '',
+        cwd,
+        notice,
+        extra: semanticExtra(sid || ''),
       })
     } catch (e) {
       audit('INJECT_FAIL', String(e?.message ?? e))
@@ -1194,7 +1246,7 @@ export function apply(ctx, patchConfig = {}) {
           // ★ 注入块由插件自己按当前库实时构建（deriveMessages 里没有它，原因见 buildInjectedBlock 的注释）。
           const sid = ses?.id ? String(ses.id) : null
           const persona = personaText()
-          const block = buildInjectedBlock(null, sid)
+          const block = buildInjectedBlock(null, sid, String(ses?.header?.cwd || ses?.cwd || ''))
           const blockReason = injection.reason
           const reasonText = blockReason === 'work-mode'
             ? '工作模式开启：不注入记忆'

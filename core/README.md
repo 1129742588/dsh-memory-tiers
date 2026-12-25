@@ -121,7 +121,7 @@ pnpm add "link:<这个目录的绝对路径>"
 | 名字 | 干什么 |
 |---|---|
 | `memory_write` | 明确把一条结论写进记忆 |
-| `memory_search` | 检索（`summary` / `detail` / `full` 三档深度） |
+| `memory_search` | 检索（`summary` / `detail` / `full` 三档深度；`scope`：`session` 本会话 / `project` 默认（本会话 + 同项目）/ `global` 跨项目参考） |
 | `memory_attend` | 确认哪些检索结果真的相关（热度 +1；只搜到不算数） |
 | `memory_forget` | 删掉记错的一条（下次整理生效，会写遗忘台账） |
 | `memory_stats` | 六层条数、待整理、整理锁、数据目录 |
@@ -220,6 +220,12 @@ off()
 ---
 
 ## 版本
+
+`1.4.0`：**会话 / 项目作用域隔离**——每条记忆带上 `sessionId` 与 `cwd`；
+注入块与 `memory_search` 默认只认本会话和同项目，其他项目与无归属的旧数据只在显式
+`memory_search(scope: "global")` 时出现并标注来源；`memory_write` 新增 `scope`；
+整理/融合不跨归属；`compaction.keepTurns` 默认值 `0 → 4`（旧配置里的 `0` 一次性迁移为 4），
+块尾提示随之改成「更早的历史已归档，最近 N 轮原文保留」。
 
 `1.3.1`：修复**缓存前缀**——`agent/pre-step` 把 runtime-context 快照移到本轮用户消息之前，
 人格 order 90，记忆块动态 `WEB_SURFACE - 5`（通常 205，排在稳定环境段之后、端口块之前）；

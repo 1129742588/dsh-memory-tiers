@@ -26,7 +26,7 @@ import { homedir } from 'node:os'
 import { join, dirname, isAbsolute } from 'node:path'
 import { isIP } from 'node:net'
 
-export const CONFIG_VERSION = 2
+export const CONFIG_VERSION = 3
 export const DEFAULT_DATA_SUBDIR = join('storages', 'memory')
 
 // ============================================================
@@ -325,9 +325,9 @@ export const SCHEMA = [
     hint: '每轮结束后把 dsh 自己的历史换成一条占位，模型只靠注入的记忆说话。',
   },
   {
-    group: '历史替代', path: 'compaction.keepTurns', type: 'number', default: 0, min: 0, max: 50, step: 1,
+    group: '历史替代', path: 'compaction.keepTurns', type: 'number', default: 4, min: 0, max: 50, step: 1,
     label: '保留最近几轮原文',
-    hint: '0 = 全部替换（完全靠记忆）；1 = 留最近一轮，其余归档。',
+    hint: '默认 4 = 留最近 4 轮原文，更早的归档进记忆；0 = 全部替换（完全靠记忆）。建议 4~6。',
   },
   {
     group: '历史替代', path: 'compaction.archiveChars', type: 'number', default: 1200, min: 100, max: 20000, step: 100,
@@ -461,7 +461,12 @@ export function probeDir(p) {
  *   ignored 不认识、原样保留但不参与运行的字段
  */
 export function normalize(raw, env = process.env) {
-  const input = raw && typeof raw === 'object' ? raw : {}
+  const input = raw && typeof raw === 'object' ? { ...raw } : {}
+  // v3：compaction.keepTurns 的默认值从 0 改成 4（保留最近 4 轮原文，更早的才归档）。
+  // 旧配置里写着的 0 是旧默认值被补齐写进文件的，不是用户的选择 → 一次性迁移为 4。
+  if (Number(input.version || 1) < 3 && getPath(input, 'compaction.keepTurns') === 0) {
+    input.compaction = { ...(input.compaction || {}), keepTurns: 4 }
+  }
   const config = { version: CONFIG_VERSION }
   const errors = []
   const filled = []
