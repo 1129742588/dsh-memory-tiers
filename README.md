@@ -42,7 +42,7 @@ dsh-memory-tiers 用六层记忆把这两个问题一起解决：
 
 ### 模型工具（模型自主调用）
 
-模型侧会拿到 5 个 `memory_*` 工具：`memory_search`（按深度检索：DL3 摘要 → DL2 原文 → DL1 流水账）、`memory_write`（主动写入记忆）、`memory_attend`（标记重点关注）、`memory_forget`（删除某条）、`memory_stats`（库状态）。注入块里的「使用规则」会教模型：**不打扰用户、上下文有就不检索、按 DL3 → DL2 → DL1 的顺序查、都没有才说不知道**。
+模型侧会拿到 5 个 `memory_*` 工具：`memory_search`（按深度检索：DL3 摘要 → DL2 原文 → DL1 流水账及 L2、L1 近期记录）、`memory_write`（主动写入记忆）、`memory_attend`（标记重点关注）、`memory_forget`（删除某条）、`memory_stats`（库状态）。注入块里的「使用规则」会教模型：**不打扰用户、普通问答优先用上下文、遗忘时用 full 检索核对记录 id、都没有才说不知道**。
 
 ### 配置页
 
