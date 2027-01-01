@@ -595,8 +595,8 @@ export function apply(ctx, patchConfig = {}) {
     {
       name: 'memory_search',
       description:
-        '检索长期记忆。当用户提到过去聊过的事、旧约定、项目历史时调用。'
-        + 'depth：summary（只搜摘要，默认）/ detail（摘要+原文）/ full（再加流水账）。',
+        '检索记忆。用户要求遗忘时，用 full 查找匹配记录的 id。'
+        + 'depth：summary（只搜摘要，默认）/ detail（摘要+原文）/ full（再加 DL1 流水账、L2 和 L1 近期记录）。',
       parameters: {
         type: 'object',
         properties: {
@@ -617,7 +617,7 @@ export function apply(ctx, patchConfig = {}) {
         if (!r.hits.length) return '没有找到相关记忆。'
         const lines = r.hits.map((h) => `- [${h.id}] (${h.layer} ${h.when}) ${h.text}`)
         lines.push('', `（${r.advice}）`)
-        lines.push('（确认这些确实相关后，请调用 memory_attend 传 id 列表；只搜到不算数）')
+        lines.push('（仅对需要保留的相关结果调用 memory_attend；待遗忘的记录请用 memory_forget）')
         return lines.join('\n')
       },
     },
@@ -641,7 +641,7 @@ export function apply(ctx, patchConfig = {}) {
     },
     {
       name: 'memory_forget',
-      description: '删除一条记错的记忆。发现记忆与用户实际说法冲突时，先 forget 再 write，不要硬留。',
+      description: '按 id 遗忘一条记忆。通过 memory_search 的 full 检索获取 id。纠错时先 forget 再 write。',
       parameters: {
         type: 'object',
         properties: { id: { type: 'string', description: '要删除的记忆 id' } },
@@ -779,6 +779,11 @@ export function apply(ctx, patchConfig = {}) {
   }
 
   const makeRows = (buf, { sid, at } = {}) => {
+    // 遗忘请求、检索结果和答复都可能复述原文。只跳过本轮自动采集，
+    // 显式 memory_write 仍生效，turn/end 的 organize 仍会消费删除信号。
+    for (const c of buf.tools.values()) {
+      if (c.name === 'memory_forget' && c.done && !c.err) return []
+    }
     const turnId = `${writer}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
     const workLike = isWorkLike(sid)
     if (workLike && runCfg.workMode?.skeleton?.enabled !== false) {
